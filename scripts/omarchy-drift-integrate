@@ -1,0 +1,156 @@
+#!/bin/bash
+# Integrate the drift helpers with the stock screensaver/lock flows, in place,
+# on both Omarchy 4.5 stable and 4.6 RC+ shells.
+#
+# The two shells differ structurally:
+#   4.5: /usr/bin/omarchy-launch-screensaver is a bash script with a per-monitor
+#        loop; the drift override is a block inside that loop.
+#        /usr/bin/omarchy-system-lock is bash; the drift feed block runs
+#        before `omarchy-shell lock lock`.
+#   4.6: /usr/bin/omarchy-launch-screensaver execs the Rust ttfx binary and the
+#        lock script dropped the drift block. On 4.6 the pre-RC bash launchers
+#        are restored wholesale (they are self-contained and their terminal
+#        fallback still works), then the drift blocks are (re)applied.
+#
+# Idempotent: every patch is a no-op when its marker is already present.
+# Backs up each touched file once as <path>.pre-drift.<ts>.
+set -euo pipefail
+
+LAUNCH=/usr/bin/omarchy-launch-screensaver
+LOCK=/usr/bin/omarchy-system-lock
+MARKER_DRIFT="# === omarchy-lockscreen-images drift ==="
+MARKER_LAUNCH="${MARKER_DRIFT} launch"
+MARKER_LOCK="${MARKER_DRIFT} lock"
+ts=$(date +%Y%m%d-%H%M%S)
+
+backup_once() { # <file>
+  [[ -f $1 && ! -f $1.pre-drift.* ]] && cp -a "$1" "$1.pre-drift.$ts" || true
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+(( EUID == 0 )) || { echo "run with sudo" >&2; exit 1; }
+have bash && have pgrep || { echo "coreutils missing" >&2; exit 1; }
+
+# ---- 4.6 RC: restore the pre-RC bash launcher that the per-monitor drift
+# override needs. Detect RC by the wrapper shape (exec of the ttfx binary).
+restore_rc_launcher() {
+  grep -q 'usr/lib/omarchy-screensaver/omarchy-screensaver' "$LAUNCH" &&
+    [[ $(wc -l <"$LAUNCH") -le 10 ]] || return 0
+
+  local cand
+  for cand in "$LAUNCH".bak.* "$LAUNCH".pre-drift.*; do
+    # First pre-RC bash launcher found on disk (update backups or ours).
+    [[ -f $cand && $(head -1 "$cand") == '#!/bin/bash' && $(wc -l <"$cand") -gt 20 ]] || continue
+    cp -a "$LAUNCH" "$LAUNCH.stock-rc.$ts"
+    cp -a "$cand" "$LAUNCH"
+    chmod 755 "$LAUNCH"
+    echo "restored pre-RC launcher from $cand"
+    return 0
+  done
+  echo "NOTE: 4.6 wrapper present and no pre-RC launcher backup found; drift screensaver will need OMARCHY_SCREENSAVER=ascii-style manual launch" >&2
+}
+
+# ---- Launcher: drift block inside the per-monitor loop (4.5 and restored 4.6).
+patch_launcher() {
+  grep -q "$MARKER_LAUNCH" "$LAUNCH" && { echo "launcher already patched"; return 0; }
+  grep -q 'while read -r m special' "$LAUNCH" || { echo "launcher: no monitor loop; skipping" >&2; return 0; }
+  backup_once "$LAUNCH"
+  python3 - "$LAUNCH" <<'PYEOF'
+import sys, re
+path = sys.argv[1]
+src = open(path).read()
+marker = "# === omarchy-lockscreen-images drift === launch"
+block = f'''  {marker}
+  if [[ ${{OMARCHY_SCREENSAVER:-}} != ascii && -x $HOME/.local/bin/omarchy-aerial-drift ]] &&
+    [[ ! -f $HOME/.local/share/omarchy/screensaver-ascii ]]; then
+    hypr_exec "$HOME/.local/bin/omarchy-aerial-drift" serve
+    continue
+  fi
+
+'''
+# Insert right after the loop's workspace line, before the terminal case.
+pat = re.compile(r'(  workspace=\$\{special:-special:screensaver-\$m\}\n)')
+src, n = pat.subn(lambda m: m.group(1) + block, src, count=1)
+if n != 1:
+    sys.exit("launcher anchor not found")
+open(path, "w").write(src)
+PYEOF
+  echo "patched $LAUNCH"
+}
+
+# ---- Lock: feed drift frames before locking (4.5 and 4.6, same anchor).
+patch_lock() {
+  grep -q "$MARKER_LOCK" "$LOCK" && { echo "lock already patched"; return 0; }
+  grep -q 'omarchy-shell lock lock' "$LOCK" || { echo "lock: no lock call; skipping" >&2; return 0; }
+  backup_once "$LOCK"
+  python3 - "$LOCK" <<'PYEOF'
+import sys
+path = sys.argv[1]
+src = open(path).read()
+anchor = "omarchy-shell lock lock >/dev/null"
+marker = "# === omarchy-lockscreen-images drift === lock"
+block = f'''{marker}
+# Drift-under-lock: start the frame feeder before locking, verify it is alive.
+if [[ -x $HOME/.local/bin/omarchy-aerial-drift ]] &&
+  [[ ! -f $HOME/.local/share/omarchy/screensaver-ascii ]]; then
+  pkill -f 'omarchy-drift' 2>/dev/null || true
+  for attempt in 1 2; do
+    setsid "$HOME/.local/bin/omarchy-aerial-drift" feed >/dev/null 2>&1 &
+    for _ in $(seq 1 30); do
+      if [[ -s /dev/shm/omarchy-drift.jpg ]] && pgrep -f omarchy-drift-feed >/dev/null; then
+        break 2
+      fi
+      sleep 0.1
+    done
+    pkill -f 'omarchy-drift-feed' 2>/dev/null || true
+    sleep 0.2
+  done
+fi
+
+'''
+src = src.replace(anchor, block + anchor, 1)
+if marker not in src:
+    sys.exit("lock anchor not found")
+open(path, "w").write(src)
+PYEOF
+  echo "patched $LOCK"
+}
+
+# ---- RC mpv rejects bare `key=value` for multi-binding names in comments
+# context; keep the stock conf warning-free on both (comment only).
+fix_mpv_conf() {
+  local conf=$HOME/.config/omarchy/mpv-screensaver.conf
+  [[ -f $conf ]] || return 0
+  if grep -q '^stop-screensaver=no$' "$conf"; then
+    sed -i 's/^stop-screensaver=no$/#stop-screensaver=no  (4.6 mpv warns: multi-binding name)/' "$conf"
+    echo "commented stop-screensaver in $conf"
+  fi
+}
+
+install_helpers() {
+  local here
+  here=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)
+  "$here/install-helpers"
+}
+
+case ${1:-integrate} in
+integrate)
+  install_helpers
+  restore_rc_launcher
+  patch_launcher
+  patch_lock
+  fix_mpv_conf
+  echo "drift integration complete (re-login or restart the shell to pick up launcher changes)"
+  ;;
+check)
+  restore_rc_launcher >/dev/null
+  grep -q "$MARKER_LAUNCH" "$LAUNCH" && echo "launch: ok" || echo "launch: MISSING"
+  grep -q "$MARKER_LOCK" "$LOCK" && echo "lock: ok" || echo "lock: MISSING"
+  user_home=$(getent passwd "${SUDO_USER:-$USER}" 2>/dev/null | cut -d: -f6); user_home=${user_home:-$HOME}
+  [[ -x $user_home/.local/bin/omarchy-aerial-drift ]] && echo "helpers: ok" || echo "helpers: MISSING"
+  ;;
+*)
+  echo "usage: omarchy-drift-integrate [integrate|check]" >&2
+  exit 2
+  ;;
+esac

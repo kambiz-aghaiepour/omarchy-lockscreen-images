@@ -70,8 +70,33 @@ scripts/omarchy-drift-feed     lock-frame feeder (python, ffmpeg pipe → /dev/s
 scripts/omarchy-lock-if-unlocked  delayed-lock guard for the hypridle timer
 scripts/mpv-screensaver.conf   default dismissal bindings, installed if absent
 scripts/install-helpers   installer with backups
+scripts/omarchy-drift-integrate   stock-flow integration, 4.5 stable + 4.6 RC (sudo)
 tests/smoke.sh            end-to-end smoke: bake 1 image, feed frames, assert JPEG
 ```
+
+## Shell integration (4.5 stable and 4.6 RC+)
+
+The stock flows adopt the helpers only if the shell's launcher/lock scripts
+reference them. 4.5 ships that wiring; 4.6's rewrite of
+`omarchy-launch-screensaver`/`omarchy-system-lock` dropped it. One command
+papers over both, idempotently (safe after every Omarchy update; it re-applies
+whatever the update removed):
+
+```sh
+sudo ~/.config/omarchy/plugins/io.github.kambiz.lockscreen-images/scripts/omarchy-drift-integrate
+```
+
+What it does, per shell:
+
+- **4.5**: inserts the drift block into the launcher's per-monitor loop and the
+  feed-before-lock block into the lock script (both no-ops if already present).
+- **4.6 RC**: detects the Rust-binary launcher wrapper, restores the pre-RC bash
+  launcher from the update's `.bak.*` (or a previous `.pre-drift.*`), then
+  applies the same two blocks; also comments the `stop-screensaver=` line that
+  4.6's mpv rejects.
+
+Backs up every touched file once as `<path>.pre-drift.<ts>`;
+`... integrate check` reports launch/lock/helpers state without changing anything.
 
 Engine config (`~/.config/lockscreen-drift.json`, written by the widget, overridable via `OMARCHY_LOCK_DRIFT_CONFIG`):
 
