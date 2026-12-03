@@ -84,6 +84,7 @@ serve() {
 
   exec mpv --fullscreen --loop-playlist=inf --shuffle \
     --input-conf="$input_conf" \
+    --stop-screensaver=no \
     --mute=yes --osc=no --osd-level=0 \
     --wayland-app-id=org.omarchy.screensaver \
     --x11-name=org.omarchy.screensaver \

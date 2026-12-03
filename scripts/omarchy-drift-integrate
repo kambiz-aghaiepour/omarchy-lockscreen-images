@@ -64,6 +64,9 @@ block = f'''  {marker}
   if [[ ${{OMARCHY_SCREENSAVER:-}} != ascii && -x $HOME/.local/bin/omarchy-aerial-drift ]] &&
     [[ ! -f $HOME/.local/share/omarchy/screensaver-ascii ]]; then
     hypr_exec "$HOME/.local/bin/omarchy-aerial-drift" serve
+    # Stay alive while mpv plays: the 4.6 idle service treats this script's
+    # exit as screensaver dismissal, which cancelled the lock timer.
+    wait_for_screensaver_window && while pgrep -f 'org.omarchy.screensaver' >/dev/null; do sleep 2; done
     continue
   fi
 
