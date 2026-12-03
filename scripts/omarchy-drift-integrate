@@ -64,9 +64,10 @@ block = f'''  {marker}
   if [[ ${{OMARCHY_SCREENSAVER:-}} != ascii && -x $HOME/.local/bin/omarchy-aerial-drift ]] &&
     [[ ! -f $HOME/.local/share/omarchy/screensaver-ascii ]]; then
     hypr_exec "$HOME/.local/bin/omarchy-aerial-drift" serve
-    # Stay alive while mpv plays: the 4.6 idle service treats this script's
-    # exit as screensaver dismissal, which cancelled the lock timer.
-    wait_for_screensaver_window && while pgrep -f 'org.omarchy.screensaver' >/dev/null; do sleep 2; done
+    DRIFT_LAUNCHED=1
+    # Wait for this monitor's window before the next: both would otherwise
+    # map on whatever monitor is focused when the async exec lands.
+    wait_for_screensaver_window || true
     continue
   fi
 
@@ -76,6 +77,25 @@ pat = re.compile(r'(  workspace=\$\{special:-special:screensaver-\$m\}\n)')
 src, n = pat.subn(lambda m: m.group(1) + block, src, count=1)
 if n != 1:
     sys.exit("launcher anchor not found")
+# Post-loop: stay alive while any screensaver mpv plays (the 4.6 idle service
+# treats this script's exit as dismissal), and let one mpv exiting dismiss all.
+tail_anchor = 'done < <(hyprctl monitors -j | jq -r'
+tail = tail_anchor + """'\\'.[] | "\\\\(\\\\.name) \\\\(\\\\.specialWorkspace.name)"\\''.)
+
+# Drift: the idle service needs this script alive while any screensaver mpv
+# plays, and one mpv exiting (Enter on the focused one) must dismiss all.
+if [[ ${DRIFT_LAUNCHED:-} == 1 ]]; then
+  wait_for_screensaver_window || true
+  while pgrep -f 'org.omarchy.screensaver' >/dev/null; do
+    total=$(pgrep -fc 'org.omarchy.screensaver' || true)
+    sleep 2
+    now=$(pgrep -fc 'org.omarchy.screensaver' || true)
+    (( now < total )) && pkill -f 'org.omarchy.screensaver' 2>/dev/null || true
+  done
+fi
+"""
+if "DRIFT_LAUNCHED" not in src:
+    src = src.replace(tail_anchor, tail, 1) if tail_anchor in src else src
 open(path, "w").write(src)
 PYEOF
   echo "patched $LAUNCH"

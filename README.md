@@ -115,3 +115,21 @@ Helpers remain in `~/.local/bin` (stock flows keep using them); remove them plus
 ## License
 
 MIT.
+
+## Troubleshooting (4.6 idle service)
+
+`journalctl --user | grep 'omarchy idle'` is the ground truth. Healthy cycle:
+
+    idle-monitor: idle -> idle-cycle-start -> process-start: screensaver
+    ... (silent while playing) ... -> idle-monitor: active on wake
+
+Known patterns:
+
+- `process-exit: screensaver` within ~100 ms of `process-start` — a stale mpv
+  matched the launcher's already-running guard; the cycle cancels. Kill stray
+  `mpv` processes and let the next idle cycle re-arm.
+- `idle-cycle-cancel: activity` right after the 3 s launch grace — a second
+  activity blip during multi-monitor window setup; the cycle re-arms on the
+  next idle transition, so the worst case is a delayed screensaver, not a
+  missed one. If it flaps repeatedly, check for devices emitting phantom
+  input (wireless dongles) and fcitx5/virtual-keyboard noise.
